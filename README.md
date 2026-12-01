@@ -159,3 +159,7 @@ tells reviewers what to check. If your agents run unattended, wire `pr-screensho
 into their pre-push step, so a missing or stale section comes back to the agent before the
 push. If a run fails twice, an agent writes the error to `tmp/screenshots/SKIPPED`, which
 the check accepts, so a broken environment doesn't block the push.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

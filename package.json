@@ -1,6 +1,7 @@
 {
   "name": "pr-screenshot",
   "private": true,
+  "license": "MIT",
   "description": "Screenshot a web app's pages for a pull request, with before/after pixel diffs",
   "type": "module",
   "dependencies": {
