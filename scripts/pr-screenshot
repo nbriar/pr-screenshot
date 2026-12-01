@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# pr-screenshot — screenshot pages of your running app and put them on the PR.
+#
+# Signs in (optionally), captures each page headless at one or more widths, uploads the
+# PNGs to an S3 bucket (or keeps them local), and prints a "### Screenshots" Markdown
+# section for the PR description, also saved to $PRS_OUT/pr-body.md. With a "before" set
+# (--before, taken from the base branch's UI) the section is a Before | After |
+# Comparison table, each pair diffed pixel by pixel. If `gh` can comment on the PR, it
+# also posts or updates a single Screenshots comment.
+#
+# Usage (inside the repo):
+#   pr-screenshot [options] <path>[=Label] [<path>[=Label] ...]
+#     pr-screenshot /dashboard "/projects/12=Project detail" "/search?q=a=Search results"
+#   A path with a query string needs a label: the label starts after the last '='.
+# Options:
+#   --pr N            PR number (default: the PR for the current branch, via gh)
+#   --as USER         sign in as this user (default: $PRS_USER; none = signed out)
+#   --no-login        capture signed-out pages even if PRS_USER is set
+#   --mobile          also capture at 390x844
+#   --widths W,...    capture at these widths instead of 1440 (e.g. 640,1024,1440)
+#   --subdomain SUB   capture on SUB.<host> (e.g. a tenant: acme -> acme.localhost:3000)
+#   --base URL        app URL (default: $PRS_BASE_URL, else http://localhost:$PORT or :3000)
+#   --wait MS         extra settle time after load and after each click (default 1000)
+#   --click SEL       click this CSS selector on every page before capturing (repeatable)
+#   --dry-run         capture only: no upload, no PR section, no comment
+#   --before          this is the "before" set (taken with the base branch's UI checked
+#                     out). Detected on its own when the changed UI files on disk are the
+#                     base's. Before and after can be taken in either order.
+# Configuration: environment variables, or .pr-screenshot.env at the repo root. See README.
+set -Eeuo pipefail
+
+src=$0
+while [[ -L $src ]]; do d=$(cd "$(dirname "$src")" && pwd); src=$(readlink "$src"); [[ $src == /* ]] || src=$d/$src; done
+SCRIPTS=$(cd "$(dirname "$src")" && pwd)
+. "$SCRIPTS/common.sh"
+
+log() { printf '\033[1;34m[pr-screenshot]\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[1;31m[pr-screenshot] %s\033[0m\n' "$*" >&2; exit 1; }
+trap 'die "failed at line $LINENO: $BASH_COMMAND"' ERR
+
+PR="" AS="" MOBILE=0 LOGIN=1 BASE="" WAIT_MS=1000 DRY=0 SUB="" WIDTHS="" BEFORE=0
+CLICKS=() PAGES=()
+while (( $# )); do
+  case "$1" in
+    --pr) PR=${2:?}; shift ;;
+    --as) AS=${2:?}; shift ;;
+    --no-login) LOGIN=0 ;;
+    --mobile) MOBILE=1 ;;
+    --widths) WIDTHS=${2:?}; shift ;;
+    --subdomain) SUB=${2:?}; shift ;;
+    --base) BASE=${2:?}; shift ;;
+    --wait) WAIT_MS=${2:?}; shift ;;
+    --click) CLICKS+=("${2:?}"); shift ;;
+    --dry-run) DRY=1 ;;
+    --before) BEFORE=1 ;;
+    -h|--help) sed -n '2,28p' "$src"; exit 0 ;;
+    -*) die "unknown option $1" ;;
+    *) PAGES+=("$1") ;;
+  esac
+  shift
+done
+(( ${#PAGES[@]} )) || die "give at least one page path, e.g. pr-screenshot /dashboard"
+for tool in git node jq curl; do command -v "$tool" >/dev/null || die "$tool is required (see README: Dependencies)"; done
+
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "run inside a git checkout"
+cd "$ROOT"
+prs_load_config "$ROOT"
+
+BASE=${BASE:-${PRS_BASE_URL:-http://localhost:${PORT:-3000}}}
+BASE=${BASE%/}
+[[ -z "$WIDTHS" || "$WIDTHS" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "--widths takes comma-separated pixels, e.g. 640,1024,1440"
+CAP_BASE=$BASE
+if [[ -n "$SUB" ]]; then
+  [[ "$SUB" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || die "--subdomain takes a hostname label, e.g. acme"
+  CAP_BASE="${BASE%%://*}://$SUB.${BASE#*://}"
+fi
+(( LOGIN )) && AS=${AS:-${PRS_USER:-}} || AS=""
+[[ -n "$AS" ]] && log "signing in as $AS"
+
+# --- make sure the app is up ---------------------------------------------------
+APP_PID=""
+cleanup() {
+  if [[ -n "$APP_PID" ]]; then kill -- -"$APP_PID" 2>/dev/null || kill "$APP_PID" 2>/dev/null || true; fi
+  [[ -n ${TMPD:-} ]] && rm -rf "$TMPD"
+  return 0
+}
+trap cleanup EXIT
+TMPD=$(mktemp -d)
+up() { curl -sS -o /dev/null --max-time "${1:-5}" "$BASE/" 2>/dev/null; }
+if ! up 5; then
+  [[ -n ${PRS_START_CMD:-} ]] || die "nothing answering at $BASE: start the app, or set PRS_START_CMD to start it for the capture"
+  mkdir -p tmp
+  log "app not running on $BASE — starting it for the capture: $PRS_START_CMD"
+  if [[ -n ${PRS_PREPARE_CMD:-} ]]; then
+    log "preparing: $PRS_PREPARE_CMD"
+    bash -c "$PRS_PREPARE_CMD" > tmp/pr-screenshot-prepare.log 2>&1 \
+      || die "PRS_PREPARE_CMD failed — see tmp/pr-screenshot-prepare.log"
+  fi
+  # Job control puts the server in its own process group, so cleanup stops its children too
+  set -m
+  bash -c "exec $PRS_START_CMD" > tmp/pr-screenshot-server.log 2>&1 &
+  APP_PID=$!
+  set +m
+  disown "$APP_PID"  # no "Terminated" job notice when cleanup stops it
+  for _ in $(seq 1 "${PRS_START_TIMEOUT:-90}"); do up 3 && break; sleep 2; done
+  up 3 || die "the app didn't come up — see tmp/pr-screenshot-server.log"
+fi
+
+# --- capture -------------------------------------------------------------------
+OUT="$ROOT/${PRS_OUT:-tmp/screenshots}"
+# Keep the other set, the pre-push stamp and pr-body.md; only this capture is replaced
+mkdir -p "$OUT" && rm -f "$OUT"/*.png "$OUT"/manifest.json
+
+pages_json=$(for p in "${PAGES[@]}"; do
+  path=${p%=*}
+  [[ "$path" == /* ]] || path="/$path"
+  label=${p##*=}; [[ "$p" == *=* ]] || label=$path
+  slug=$(printf '%s' "$path" | sed -E 's#[^A-Za-z0-9]+#-#g; s#^-+##; s#-+$##' | cut -c1-50); slug=${slug:-root}
+  jq -nc --arg path "$path" --arg label "$label" --arg slug "$slug" '{path:$path,label:$label,slug:$slug}'
+done | jq -sc .)
+clicks_json='[]'
+(( ${#CLICKS[@]} )) && clicks_json=$(printf '%s\n' "${CLICKS[@]}" | jq -R . | jq -sc .)
+
+log "capturing ${#PAGES[@]} page(s) from $CAP_BASE${WIDTHS:+ at widths $WIDTHS}"
+PRS_ROOT="$ROOT" PRS_CAPTURE_BASE="$CAP_BASE" PRS_OUT_DIR="$OUT" PRS_USER="$AS" \
+PRS_PAGES="$pages_json" PRS_WIDTHS="$WIDTHS" PRS_MOBILE="$MOBILE" PRS_WAIT_MS="$WAIT_MS" \
+PRS_CLICKS="$clicks_json" node "$SCRIPTS/capture.mjs"
+
+bad=$(jq -r '.[] | select((.status|tostring) | test("^(2|3)") | not) | "\(.path) [\(.viewport)] → \(.status)"' "$OUT/manifest.json")
+[[ -z "$bad" ]] || log "warning — non-2xx pages (screenshotted anyway):"$'\n'"$bad"
+redirected=$(jq -r '.[] | select(.login_redirect) | .path' "$OUT/manifest.json")
+[[ -z "$redirected" ]] || die "these pages redirected to the login page (wrong user or permissions?): $redirected"
+log "captured: $(jq -r 'map(.file) | join(", ")' "$OUT/manifest.json")"
+
+if (( DRY )); then log "dry run: files in $OUT"; exit 0; fi
+
+# --- PR --------------------------------------------------------------------------
+MARK="<!-- pr-screenshot -->"
+BRANCH=$(git rev-parse --abbrev-ref HEAD)
+HAVE_GH=0; command -v gh >/dev/null && HAVE_GH=1
+if [[ -z "$PR" ]] && (( HAVE_GH )); then PR=$(gh pr view --json number -q .number 2>/dev/null || true); fi
+[[ -n "$PR" ]] || log "no PR for $BRANCH yet — paste the section into the PR description when you open it"
+
+# --- before or after? --------------------------------------------------------------
+stamp_rc=0
+if (( BEFORE )); then "$SCRIPTS/pr-screenshot-check" --stamp --before >/dev/null 2>&1 || stamp_rc=$?
+else "$SCRIPTS/pr-screenshot-check" --stamp >/dev/null 2>&1 || stamp_rc=$?; fi
+(( stamp_rc == 3 )) && BEFORE=1
+
+# Each set is kept (PNGs and URLs), so before and after can be taken in either order
+# and the section always pairs them: before on the left, after on the right.
+SETS="$OUT/sets"; mkdir -p "$SETS"
+if (( BEFORE )); then
+  kind=before other=after
+  ref=$(git merge-base HEAD "$(prs_base_ref || echo HEAD)" 2>/dev/null || git rev-parse HEAD)
+else
+  kind=after other=before ref=$(git rev-parse HEAD)
+fi
+rm -rf "${SETS:?}/$kind" && mkdir -p "$SETS/$kind" && cp "$OUT"/*.png "$SETS/$kind/"
+rm -f "$SETS/compare.json"
+
+# --- compare ---------------------------------------------------------------------
+if [[ -s $SETS/$other.json ]] && jq -e '.shots | all(has("file"))' "$SETS/$other.json" >/dev/null; then
+  pairs=$(jq -c --slurpfile o "$SETS/$other.json" --arg sets "$SETS" --arg kind "$kind" --arg other "$other" --arg out "$OUT" '
+    [ .[] as $c | $o[0].shots[] | select(.path == $c.path and .viewport == $c.viewport) |
+      {path: $c.path, viewport: $c.viewport,
+       before: "\($sets)/before/\(if $kind == "before" then $c.file else .file end)",
+       after:  "\($sets)/after/\(if $kind == "after" then $c.file else .file end)",
+       diff: "\($out)/diff-\($c.file)"} ]' "$OUT/manifest.json")
+  if [[ $(jq length <<<"$pairs") -gt 0 ]]; then
+    if PRS_ROOT="$ROOT" PRS_PAIRS="$pairs" PRS_COMPARE_OUT="$SETS/compare.json" node "$SCRIPTS/compare.mjs"; then
+      log "compared $(jq length "$SETS/compare.json") before/after pair(s): $(jq -r '[.[] | select(.identical)] | length' "$SETS/compare.json") identical"
+      cp "$OUT"/diff-*.png "$SETS/$kind/" 2>/dev/null || true
+    else
+      rm -f "$SETS/compare.json"; log "warning — the before/after comparison failed; the section goes out without it"
+    fi
+  fi
+fi
+
+# --- upload ------------------------------------------------------------------------
+if [[ -n ${PRS_S3_BUCKET:-} ]]; then
+  command -v aws >/dev/null || die "PRS_S3_BUCKET is set but the aws CLI is missing"
+  region=${PRS_S3_REGION:-us-east-1}
+  slug=${PR:-branch-$(printf '%s' "$BRANCH" | sed -E 's#[^A-Za-z0-9]+#-#g' | cut -c1-60)}
+  # The random suffix keeps URLs unguessable; the bucket should not allow listing
+  key="${PRS_S3_PREFIX:-pr}/$slug-$(openssl rand -hex 12)"
+  aws s3 cp --only-show-errors --recursive --region "$region" \
+    --exclude '*' --include '*.png' --content-type image/png \
+    "$SETS/$kind/" "s3://$PRS_S3_BUCKET/$key/" \
+    || die "upload to s3://$PRS_S3_BUCKET failed — check your AWS credentials"
+  raw="${PRS_PUBLIC_BASE_URL:-https://$PRS_S3_BUCKET.s3.$region.amazonaws.com}"
+  raw="${raw%/}/$key"
+  log "uploaded to $raw/"
+else
+  raw="$SETS/$kind"
+  log "PRS_S3_BUCKET not set: images stay local ($raw), so the section won't render on GitHub"
+fi
+
+jq --arg raw "$raw" --arg branch "$BRANCH" --arg sha "$(git rev-parse --short "$ref")" --arg as "$AS" \
+  '{meta: {branch: $branch, sha: $sha, as: $as},
+    shots: map({path, label, viewport, file, url: "\($raw)/\(.file)"})}' \
+  "$OUT/manifest.json" > "$SETS/$kind.json"
+if [[ -s $SETS/compare.json ]]; then
+  jq --arg raw "$raw" 'map(. + {diff_url: (if .diff then "\($raw)/\(.diff)" else null end)})' \
+    "$SETS/compare.json" > "$TMPD/compare.json" && mv "$TMPD/compare.json" "$SETS/compare.json"
+fi
+
+render_body() {
+  [[ -s $SETS/after.json ]] || return 1
+  local before=$SETS/before.json compare=$SETS/compare.json
+  [[ -s $before ]] || { before=$TMPD/none.json; echo '{"meta":{},"shots":[]}' > "$before"; }
+  [[ -s $compare ]] || { compare=$TMPD/nocompare.json; echo '[]' > "$compare"; }
+  jq -rn --arg mark "$MARK" --slurpfile a "$SETS/after.json" --slurpfile b "$before" --slurpfile c "$compare" '
+    $a[0] as $A | $b[0] as $B | $c[0] as $C |
+    def img($s; $w): "<img alt=\"\($s.label) (\($s.viewport))\" src=\"\($s.url)\" width=\"\($w)\">";
+    def full($s): if $s.viewport == "mobile" then 300 else 800 end;
+    def half($s): if $s.viewport == "mobile" then 180 else 360 end;
+    def cell($s): if $s then img($s; half($s)) else "_not captured_" end;
+    def verdict($p; $vp): ($C | map(select(.path == $p and .viewport == $vp)) | first) as $v |
+      if $v == null then "_not compared_"
+      elif $v.identical then "**Identical**"
+      else "<img alt=\"diff\" src=\"\($v.diff_url)\" width=\"\(if $vp == "mobile" then 120 else 240 end)\"><br>**\($v.summary | sub("^Changed: "; "Changed:** "))"
+      end;
+    def signed($m): if ($m.as // "") != "" then ", signed in as `\($m.as)`" else "" end;
+    $mark, "### Screenshots",
+    (if ($B.shots | length) > 0
+     then "_Before (left) = base `\($B.meta.sha)`; after (right) = `\($A.meta.branch)` @ `\($A.meta.sha)`\(signed($A.meta)).\(if ($C | length) > 0 then " Compared \($C | length) pair(s): \($C | map(select(.identical)) | length) identical, \($C | map(select(.identical | not)) | length) changed (changed areas boxed in magenta)." else "" end)_"
+     else "_Branch `\($A.meta.branch)` @ `\($A.meta.sha)`\(signed($A.meta))._" end),
+    "",
+    ( reduce ($A.shots + $B.shots)[].path as $p ([]; if any(.[]; . == $p) then . else . + [$p] end)
+      | .[] as $p
+      | ($A.shots | map(select(.path == $p))) as $as
+      | ($B.shots | map(select(.path == $p))) as $bs
+      | "#### \(($as + $bs)[0].label) — `\($p)`",
+        (if ($bs | length) == 0 then ($as | map(img(.; full(.))) | join(" "))
+         else "| Before | After | Comparison |", "| --- | --- | --- |",
+           ( ($as + $bs | map(.viewport) | unique)[] as $vp
+             | "| \(cell($bs | map(select(.viewport == $vp)) | first)) | \(cell($as | map(select(.viewport == $vp)) | first)) | \(verdict($p; $vp)) |" )
+         end),
+        "" )
+  '
+}
+
+BODY="$OUT/pr-body.md"
+if (( BEFORE )); then
+  log "before set saved. Restore your branch's files (e.g. \`git checkout HEAD -- <dirs>\`) before you continue."
+  if render_body > "$BODY"; then
+    log "paired with your after set. Put this section, unchanged, at the end of the PR description (saved to $BODY):"
+    cat "$BODY"
+  else
+    rm -f "$BODY"
+    log "no after set yet: take it on your branch with the same paths and options. Its section pairs both sets."
+  fi
+  exit 0
+fi
+
+render_body > "$BODY"
+if [[ -n "$PR" && "${PRS_COMMENT:-1}" == 1 && $HAVE_GH == 1 && -n ${PRS_S3_BUCKET:-} ]]; then
+  REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner)
+  comment_id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+    --jq ".[] | select(.body | startswith(\"$MARK\")) | .id" 2>/dev/null | tail -1 || true)
+  if [[ -n "$comment_id" ]] && gh api -X PATCH "repos/$REPO/issues/comments/$comment_id" -F body=@"$BODY" >/dev/null 2>&1; then
+    log "updated the screenshot comment on #$PR"
+  elif [[ -z "$comment_id" ]] && gh pr comment "$PR" --body-file "$BODY" >/dev/null 2>&1; then
+    log "posted a screenshot comment on #$PR"
+  else
+    log "couldn't comment on #$PR with this gh login"
+  fi
+fi
+log "put this section, unchanged, at the end of the PR description, replacing any older Screenshots section (saved to $BODY):"
+cat "$BODY"

@@ -1,0 +1,9 @@
+{
+  "name": "pr-screenshot",
+  "private": true,
+  "description": "Screenshot a web app's pages for a pull request, with before/after pixel diffs",
+  "type": "module",
+  "dependencies": {
+    "@playwright/test": "^1.49.0"
+  }
+}

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Git pre-push hook: blocks a push that changes UI files without fresh screenshots.
+# Install: cp examples/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+# Bypass once with `git push --no-verify`.
+exec pr-screenshot-check

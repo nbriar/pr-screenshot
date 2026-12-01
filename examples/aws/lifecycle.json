@@ -1,0 +1,10 @@
+{
+  "Rules": [
+    {
+      "ID": "expire-pr-screenshots",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "pr/" },
+      "Expiration": { "Days": 90 }
+    }
+  ]
+}

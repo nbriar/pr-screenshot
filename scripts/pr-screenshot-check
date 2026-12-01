@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# pr-screenshot-check — refuse a push whose UI change has no fresh screenshots.
+#
+# Run it as a git pre-push hook (or any pre-push step) so a change that skipped
+# `pr-screenshot` is caught before the push, not a review round later. It passes when:
+#   - the branch changes no UI file (PRS_UI_PATTERN; see common.sh for the default), or
+#   - $PRS_OUT/pr-body.md has a "### Screenshots" section with at least one image,
+#     taken from the current UI: $PRS_OUT/ui.stamp (written by pr-screenshot) matches a
+#     hash of the changed UI files. Without a stamp, the body must be newer than every
+#     changed UI file, or
+#   - $PRS_OUT/SKIPPED exists and holds the error pr-screenshot failed with.
+#
+# --stamp records the stamp for an "after" capture. For a "before" capture (--before,
+# or the changed UI files on disk are back at their base versions) it leaves the
+# stamp alone and exits 3, so the after-stamp survives.
+#
+# Usage (inside the repo): pr-screenshot-check [--base REF] [--stamp [--before]]
+set -Eeuo pipefail
+# Follow the ~/.local/bin symlink back to scripts/ (no `readlink -f` on older macOS)
+src=$0
+while [[ -L $src ]]; do d=$(cd "$(dirname "$src")" && pwd); src=$(readlink "$src"); [[ $src == /* ]] || src=$d/$src; done
+. "$(cd "$(dirname "$src")" && pwd)/common.sh"
+
+BASE="" STAMP=0 BEFORE=0
+while (( $# )); do
+  case "$1" in
+    --base) BASE=${2:?}; shift ;;
+    --stamp) STAMP=1 ;;
+    --before) BEFORE=1 ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    *) echo "pr-screenshot-check: unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+prs_load_config "$ROOT"
+DIR=${PRS_OUT:-tmp/screenshots}
+
+BASE=${BASE:-$(prs_base_ref || true)}
+# No base to compare against says nothing about the change: don't block
+[[ -n "$BASE" ]] || { echo "pr-screenshot-check: no base branch found; skipping"; exit 0; }
+
+MB=$(git merge-base HEAD "$BASE")
+UI=()
+while IFS= read -r f; do [[ -n $f ]] && UI+=("$f"); done < <(prs_ui_files "$MB")
+
+ui_hash() {
+  local f
+  for f in ${UI[@]+"${UI[@]}"}; do
+    [[ -e $f ]] && { printf '%s ' "$f"; git hash-object "$f"; }
+  done | prs_sha256
+}
+
+# Whether the changed UI files on disk are the base's: they differ from HEAD, and every
+# one the base has matches its base version (files the branch adds stay put under
+# `git checkout <base> -- <dirs>`).
+at_base() {
+  local f differs=0 base_blob
+  for f in ${UI[@]+"${UI[@]}"}; do
+    [[ -e $f ]] || continue
+    [[ "$(git hash-object "$f")" == "$(git rev-parse -q --verify "HEAD:$f")" ]] || differs=1
+    base_blob=$(git rev-parse -q --verify "$MB:$f" || true)
+    [[ -z $base_blob || "$(git hash-object "$f")" == "$base_blob" ]] || return 1
+  done
+  (( differs ))
+}
+
+if (( STAMP )); then
+  mkdir -p "$DIR"
+  (( ${#UI[@]} )) || exit 0
+  if (( BEFORE )) || at_base; then
+    echo "pr-screenshot-check: before capture; the stamp still reflects your last after capture"
+    exit 3
+  fi
+  ui_hash > "$DIR/ui.stamp"
+  exit 0
+fi
+
+if (( ${#UI[@]} == 0 )); then
+  echo "pr-screenshot-check: no UI files changed; nothing to check"
+  exit 0
+fi
+
+BODY=$DIR/pr-body.md
+if [[ -s $DIR/SKIPPED ]]; then
+  echo "pr-screenshot-check: screenshots skipped after a script failure, recorded in $DIR/SKIPPED:"
+  sed -n '1,10p' "$DIR/SKIPPED"
+  exit 0
+fi
+
+fail() {
+  cat >&2 <<MSG
+pr-screenshot-check: $1
+
+This branch changes UI files (${#UI[@]}), for example:
+$(printf '  %s\n' "${UI[@]:0:8}")
+
+Before pushing, run \`pr-screenshot <path>[=Label] ...\` for every page whose output
+changes, open each PNG to check it, and put the printed "### Screenshots" section at
+the end of the PR description. Then push again.
+Only if pr-screenshot fails after one retry: write its error to $DIR/SKIPPED and
+paste the same error into the PR description under "### Screenshots".
+MSG
+  exit 1
+}
+
+[[ -s $BODY ]] || fail "no $BODY: pr-screenshot has not been run in this checkout."
+grep -q '^### Screenshots' "$BODY" || fail "$BODY has no \"### Screenshots\" section."
+grep -qE '!\[|<img ' "$BODY" || fail "$BODY has no images."
+
+if [[ -s $DIR/ui.stamp ]]; then
+  [[ "$(cat "$DIR/ui.stamp")" == "$(ui_hash)" ]] \
+    || fail "the UI files changed since the screenshots were taken. Re-run pr-screenshot."
+else
+  newest=0
+  for f in "${UI[@]}"; do
+    [[ -e $f ]] || continue
+    m=$(prs_mtime "$f"); (( m > newest )) && newest=$m
+  done
+  (( $(prs_mtime "$BODY") >= newest )) \
+    || fail "$BODY is older than your latest UI edit. Re-run pr-screenshot."
+fi
+
+echo "pr-screenshot-check: screenshots present and taken from the current UI"
