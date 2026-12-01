@@ -45,7 +45,7 @@ plus `gh` and `awscli` from their own install guides.
 ## Install
 
 ```bash
-git clone <this repo> ~/.claude/skills/pr-screenshot
+git clone https://github.com/nbriar/pr-screenshot.git ~/.claude/skills/pr-screenshot
 ~/.claude/skills/pr-screenshot/install.sh
 ```
 
